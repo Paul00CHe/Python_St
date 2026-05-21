@@ -10,13 +10,13 @@ class Animal():
         return self.name
     def makeNoise(self):
         print(self.name, "говорит Гррр")
-class Cat(Animal):
+class Cat(Animal): # Наследование из Animal
     def __init__(self):
         Animal.__init__(self)
         print("Родился кот")
     def makeNoise(self):
         print(self.name, "говорит Мяу")
-class Dog(Animal):
+class Dog(Animal): # Наследование из Animal
     def __init__(self):
         Animal.__init__(self)
         print("Родилась собака")
