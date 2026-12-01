@@ -1,7 +1,6 @@
 import os
 import win32com.client
 
-# Автоматически определяем папку, в которой лежит этот скрипт
 current_folder = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -15,12 +14,17 @@ def convert_doc_to_docx_word(folder_path):
                 "~$"
             ):
                 doc_path = os.path.join(folder_path, filename)
-                docx_path = os.path.splitext(doc_path) + ".docx"
+                docx_path = os.path.splitext(doc_path)[0] + ".docx"
 
                 print(f"Конвертирую: {filename}...")
                 doc = word.Documents.Open(doc_path)
                 doc.SaveAs2(docx_path, FileFormat=16)
                 doc.Close()
+
+                # Проверяем, что новый файл создан, и удаляем старый
+                if os.path.exists(docx_path):
+                    os.remove(doc_path)
+                    print(f"Удален оригинал: {filename}")
     finally:
         word.Quit()
 
