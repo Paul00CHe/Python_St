@@ -5,169 +5,216 @@ from typing import List, Optional, Tuple
 from docx import Document
 import pandas as pd
 
+# Фильтр имен входных файлов (проверяется имя файла без расширения .docx):
+# XXXXX.(363XXX | 364XXX | 484XXX | 06XXXX | 301XXX | 307XXX).XXX(или XXXX, или XXXXX)Y
+FILENAME_PATTERN = re.compile(
+    r"^\d{5}\.(?:363\d{3}|364\d{3}|484\d{3}|06\d{4}|301\d{3}|307\d{3})\.\d{3,5}.*$"
+)
+
 # Строгий шаблон: ровно 3 цифры . ровно 4 цифры . ровно 3 цифры
 CODE_PATTERN = re.compile(r"(?<!\d)\d{3}\.\d{4}\.\d{3}(?!\d)")
 
-# Заголовки разделов спецификации (удаляется только сама строка с этим словом)
-SKIP_HEADERS = {
+# Разделы, которые пропускаются ПОЛНОСТЬЮ (вместе со всем содержимым до следующего раздела)
+SKIP_SECTIONS_FULL = {
     "документация",
+}
+
+# Заголовки разделов, у которых удаляется ТОЛЬКО сама строка-заголовок, а позиции остаются
+SKIP_HEADERS_ONLY = {
+    "сборочные единицы",
     "стандартные изделия",
     "детали",
     "материалы",
+    "комплексы",
+    "комплекты",
 }
 
+# Все известные заголовки разделов (для определения границы конца раздела "Документация")
+ALL_SECTION_HEADERS = SKIP_SECTIONS_FULL | SKIP_HEADERS_ONLY
 
-def should_skip_row(cells: List[str]) -> bool:
-  """Пропускает только саму строку, если в ней ячейка целиком является заголовком раздела."""
-  for cell in cells:
-    cleaned = cell.lower().strip(" :._-–—")
-    if cleaned in SKIP_HEADERS:
-      return True
-  return False
+
+def detect_section_header(cells: List[str]) -> Optional[str]:
+    """
+    Проверяет, является ли строка заголовком раздела.
+    Возвращает нормализованное название раздела или None.
+    """
+    for cell in cells:
+        cleaned = cell.lower().strip(" :._-–—")
+        if cleaned in ALL_SECTION_HEADERS:
+            return cleaned
+    return None
 
 
 def clean_and_extract(cells: List[str]) -> Tuple[List[str], List[str]]:
-  """Вырезает коды 123.1234.123 из ячеек и возвращает (очищенные_ячейки, найденные_коды)."""
-  found_codes = []
-  cleaned_cells = []
-
-  for cell in cells:
-    matches = CODE_PATTERN.findall(cell)
-    if matches:
-      found_codes.extend(matches)
-      cleaned_text = CODE_PATTERN.sub("", cell)
-      cleaned_text = re.sub(r"\s{2,}", " ", cleaned_text).strip(" ,;-")
-      cleaned_cells.append(cleaned_text)
-    else:
-      cleaned_cells.append(cell)
-
-  return cleaned_cells, found_codes
+    """Вырезает коды 123.1234.123 из ячеек и возвращает (очищенные_ячейки, найденные_коды)."""
+    found_codes = []
+    cleaned_cells = []
+    for cell in cells:
+        matches = CODE_PATTERN.findall(cell)
+        if matches:
+            found_codes.extend(matches)
+            cleaned_text = CODE_PATTERN.sub("", cell)
+            cleaned_text = re.sub(r"\s{2,}", " ", cleaned_text).strip(" ,;-")
+            cleaned_cells.append(cleaned_text)
+        else:
+            cleaned_cells.append(cell)
+    return cleaned_cells, found_codes
 
 
 def merge_multiline_rows(raw_rows: List[List[str]]) -> List[List[str]]:
-  """Объединяет строки с пустой 1-й ячейкой со строкой выше (только для 4-го и 5-го столбцов исходной таблицы)."""
-  merged_rows: List[List[str]] = []
-  current_row: Optional[List[str]] = None
-  current_codes: List[str] = []
+    """
+    Объединяет многострочные позиции.
+    Разделители:
+    1) Полностью пустая строка.
+    2) Непустая первая ячейка в новой таблице (после удаления первых 2 столбцов и очистки).
+    """
+    merged_rows: List[List[str]] = []
+    current_row: Optional[List[str]] = None
+    current_codes: List[str] = []
 
-  for cells in raw_rows:
-    cleaned_cells, found_codes = clean_and_extract(cells)
+    for cells in raw_rows:
+        cleaned_cells, found_codes = clean_and_extract(cells)
 
-    # Проверяем первую ячейку (после удаления первых двух столбцов исходной таблицы)
-    if cleaned_cells and cleaned_cells[0]:
-      if current_row is not None:
+        # Проверяем, есть ли данные хотя бы в одном столбце
+        has_data = any(bool(c) for c in cleaned_cells) or bool(found_codes)
+
+        # Условие 1: Полностью пустая строка — закрываем текущую позицию и сбрасываем буфер
+        if not has_data:
+            if current_row is not None:
+                current_row.append(", ".join(current_codes))
+                merged_rows.append(current_row)
+                current_row = None
+                current_codes = []
+            continue
+
+        # Условие 2: Проверяем первую ячейку уже в новой таблице (после удаления 2 столбцов и очистки)
+        first_cell_not_empty = bool(cleaned_cells and cleaned_cells[0].strip())
+
+        if current_row is None or first_cell_not_empty:
+            if current_row is not None:
+                current_row.append(", ".join(current_codes))
+                merged_rows.append(current_row)
+
+            current_row = list(cleaned_cells)
+            current_codes = list(found_codes)
+        else:
+            # Дочерняя строка (первая ячейка новой таблицы пустая, но в других столбцах есть данные)
+            if len(cleaned_cells) > len(current_row):
+                current_row.extend([""] * (len(cleaned_cells) - len(current_row)))
+
+            for col_idx, val in enumerate(cleaned_cells):
+                if val:
+                    if current_row[col_idx]:
+                        current_row[col_idx] = f"{current_row[col_idx]} {val}"
+                    else:
+                        current_row[col_idx] = val
+
+            current_codes.extend(found_codes)
+
+    # Сохраняем последнюю позицию, если файл не закончился пустой строкой
+    if current_row is not None:
         current_row.append(", ".join(current_codes))
         merged_rows.append(current_row)
 
-      current_row = list(cleaned_cells)
-      current_codes = list(found_codes)
-    else:
-      # Первая ячейка пустая — склеиваем со строкой выше
-      if current_row is not None:
-        if len(cleaned_cells) > len(current_row):
-          current_row.extend([""] * (len(cleaned_cells) - len(current_row)))
-
-        # Исходные 4-й и 5-й столбцы после удаления первых двух имеют индексы 1 и 2
-        for col_idx in (1, 2):
-          if col_idx < len(cleaned_cells):
-            val = cleaned_cells[col_idx]
-            if val:
-              if current_row[col_idx]:
-                current_row[col_idx] = f"{current_row[col_idx]} {val}"
-              else:
-                current_row[col_idx] = val
-
-        current_codes.extend(found_codes)
-      else:
-        current_row = list(cleaned_cells)
-        current_codes = list(found_codes)
-
-  if current_row is not None:
-    current_row.append(", ".join(current_codes))
-    merged_rows.append(current_row)
-
-  return merged_rows
+    return merged_rows
 
 
 def word_tables_to_excel(docx_path: Path, excel_path: Path) -> bool:
-  doc = Document(docx_path)
+    doc = Document(docx_path)
+    if not doc.tables:
+        return False
 
-  if not doc.tables:
-    return False
+    # Если таблица всего одна — берем её; если несколько — берем все, кроме последней
+    target_tables = doc.tables if len(doc.tables) == 1 else doc.tables[:-1]
+    file_label = docx_path.stem  # Имя файла без расширения
 
-  # Если таблица всего одна — берем её; если несколько — берем все, кроме последней
-  target_tables = doc.tables if len(doc.tables) == 1 else doc.tables[:-1]
+    collected_rows: List[List[str]] = []
+    in_skipped_section = False
 
-  all_combined_rows: List[List[str]] = []
-  file_label = docx_path.stem  # Имя файла без расширения
+    for table_idx, table in enumerate(target_tables):
+        table_rows = []
+        for row in table.rows:
+            cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
+            # Удаляем первые 2 столбца таблицы (пустые строки оставляем как разделители)
+            trimmed_cells = cells[2:]
+            table_rows.append(trimmed_cells)
 
-  for table_idx, table in enumerate(target_tables):
-    raw_rows = []
+        # У всех таблиц, кроме первой (table_idx > 0), удаляем первую строку (шапку)
+        if table_idx > 0 and table_rows:
+            table_rows = table_rows[1:]
 
-    for row in table.rows:
-      cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
+        for row in table_rows:
+            section = detect_section_header(row)
+            if section is not None:
+                # Встретили заголовок раздела: вставляем пустую строку-разделитель
+                collected_rows.append([""] * len(row))
 
-      # Удаляем первые 2 столбца таблицы
-      trimmed_cells = cells[2:]
+                if section in SKIP_SECTIONS_FULL:
+                    in_skipped_section = True
+                else:
+                    in_skipped_section = False
+                continue
 
-      if not any(trimmed_cells):
-        continue
+            if in_skipped_section:
+                continue
 
-      raw_rows.append(trimmed_cells)
+            collected_rows.append(row)
 
-    # У всех таблиц, кроме первой (table_idx > 0), удаляем первую строку
-    if table_idx > 0 and raw_rows:
-      raw_rows = raw_rows[1:]
+    if not collected_rows:
+        return False
 
-    # Удаляем только сами строки-заголовки разделов, оставляя все позиции внутри разделов
-    filtered_rows = [row for row in raw_rows if not should_skip_row(row)]
+    processed_rows = merge_multiline_rows(collected_rows)
+    if not processed_rows:
+        return False
 
-    if filtered_rows:
-      processed_rows = merge_multiline_rows(filtered_rows)
-      for row in processed_rows:
-        all_combined_rows.append([file_label] + row)
+    all_combined_rows = [[file_label] + row for row in processed_rows]
 
-  if not all_combined_rows:
-    return False
+    with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
+        df = pd.DataFrame(all_combined_rows)
+        df.to_excel(writer, sheet_name="Данные", index=False, header=False)
 
-  with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
-    df = pd.DataFrame(all_combined_rows)
-    df.to_excel(writer, sheet_name="Данные", index=False, header=False)
-
-  return True
+    return True
 
 
 def process_folder(
     input_folder: str, output_folder: Optional[str] = None
 ) -> None:
-  in_dir = Path(input_folder)
-  out_dir = Path(output_folder) if output_folder else in_dir
-  out_dir.mkdir(parents=True, exist_ok=True)
+    in_dir = Path(input_folder)
+    out_dir = Path(output_folder) if output_folder else in_dir
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-  docx_files = [f for f in in_dir.glob("*.docx") if not f.name.startswith("~$")]
+    all_docx = [f for f in in_dir.glob("*.docx") if not f.name.startswith("~$")]
+    if not all_docx:
+        print(f"В папке '{in_dir}' не найдено файлов .docx.")
+        return
 
-  if not docx_files:
-    print(f"В папке '{in_dir}' не найдено файлов .docx.")
-    return
+    # Отбираем только файлы, подходящие под шаблон имени
+    docx_files = [f for f in all_docx if FILENAME_PATTERN.match(f.stem)]
+    skipped_by_name = len(all_docx) - len(docx_files)
 
-  processed = 0
-  for docx_file in docx_files:
-    excel_file = out_dir / docx_file.with_suffix(".xlsx").name
+    if skipped_by_name > 0:
+        print(f"Отфильтровано по имени файла (не подходят под шаблон): {skipped_by_name}")
 
-    try:
-      if word_tables_to_excel(docx_file, excel_file):
-        print(f"[OK] {docx_file.name} -> {excel_file.name}")
-        processed += 1
-      else:
-        print(f"[Пропущен] {docx_file.name} (таблицы не найдены или пусты)")
-    except Exception as e:
-      print(f"[Ошибка] {docx_file.name}: {e}")
+    if not docx_files:
+        print("Нет файлов .docx, удовлетворяющих заданному шаблону имени.")
+        return
 
-  print(f"\nГотово! Обработано файлов: {processed} из {len(docx_files)}")
+    processed = 0
+    for docx_file in docx_files:
+        excel_file = out_dir / docx_file.with_suffix(".xlsx").name
+        try:
+            if word_tables_to_excel(docx_file, excel_file):
+                print(f"[OK] {docx_file.name} -> {excel_file.name}")
+                processed += 1
+            else:
+                print(f"[Пропущен] {docx_file.name} (таблицы не найдены или пусты)")
+        except Exception as e:
+            print(f"[Ошибка] {docx_file.name}: {e}")
+
+    print(f"\nГотово! Обработано файлов: {processed} из {len(docx_files)}")
 
 
 if __name__ == "__main__":
-  target_dir = sys.argv[1] if len(sys.argv) > 1 else "."
-  process_folder(input_folder=target_dir)
-
-input("\nНажмите Enter, чтобы закрыть окно...")
+    target_dir = sys.argv[1] if len(sys.argv) > 1 else "."
+    process_folder(input_folder=target_dir)
+    input("\nНажмите Enter, чтобы закрыть окно...")

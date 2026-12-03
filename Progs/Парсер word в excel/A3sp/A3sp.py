@@ -144,6 +144,14 @@ def word_tables_to_excel(
                 if matched_marker is None:
                     continue
 
+                # Строку с маркером НЕ включаем в результат —
+                # она уже помечена, начинаем собирать данные со следующей строки.
+                # Но её ячейки нужно «запомнить» в seen_tcs, чтобы не потерять
+                # информацию об объединённых ячейках (если маркер был в объединённой
+                # по вертикали ячейке, продолжение ниже не должно дублироваться).
+                extract_clean_row_cells(row, seen_tcs)
+                continue
+
             # Извлекаем ячейки без дублирования от объединений Word
             cells = extract_clean_row_cells(row, seen_tcs)
 
@@ -157,7 +165,8 @@ def word_tables_to_excel(
             raw_rows.append(cells)
 
         if raw_rows and matched_marker is not None:
-            # Для "Общие сводные данные" проверяем 3-й столбец (индекс 2), для "Сводные данные" — 1-й (индекс 0)
+            # Для "Общие сводные данные" проверяем 3-й столбец (индекс 2),
+            # для "Сводные данные" — 1-й (индекс 0)
             key_idx = 2 if matched_marker == MARKER_COMMON.lower() else 0
             processed_rows = merge_multiline_rows(raw_rows, key_col_idx=key_idx)
 
