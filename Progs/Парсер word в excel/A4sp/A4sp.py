@@ -1,9 +1,38 @@
+import logging
+import os
 from pathlib import Path
 import re
 import sys
 from typing import List, Optional, Tuple
 from docx import Document
 import pandas as pd
+
+
+logger = logging.getLogger(__name__)
+
+
+def setup_logging(log_path):
+    """Настраивает логгер модуля: файл + консоль."""
+    if logger.handlers:          # уже настроен — ничего не делаем
+        return logger
+
+    logger.setLevel(logging.INFO)
+    formatter = logging.Formatter(
+        fmt="%(asctime)s | %(levelname)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    file_handler = logging.FileHandler(log_path, mode="w", encoding="utf-8")
+    file_handler.setFormatter(formatter)
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+
+    logger.addHandler(file_handler)
+    logger.addHandler(stream_handler)
+    logger.propagate = False     # чтобы не дублировалось через root
+    return logger
+
 
 # Фильтр имен входных файлов (проверяется имя файла без расширения .docx):
 # XXXXX.(363XXX | 364XXX | 484XXX | 06XXXX | 301XXX | 307XXX).XXX(или XXXX, или XXXXX)Y
@@ -185,7 +214,7 @@ def process_folder(
 
     all_docx = [f for f in in_dir.glob("*.docx") if not f.name.startswith("~$")]
     if not all_docx:
-        print(f"В папке '{in_dir}' не найдено файлов .docx.")
+        logger.warning(f"В папке '{in_dir}' не найдено файлов .docx.")
         return
 
     # Отбираем только файлы, подходящие под шаблон имени
@@ -193,10 +222,10 @@ def process_folder(
     skipped_by_name = len(all_docx) - len(docx_files)
 
     if skipped_by_name > 0:
-        print(f"Отфильтровано по имени файла (не подходят под шаблон): {skipped_by_name}")
+        logger.info(f"Отфильтровано по имени файла (не подходят под шаблон): {skipped_by_name}")
 
     if not docx_files:
-        print("Нет файлов .docx, удовлетворяющих заданному шаблону имени.")
+        logger.warning("Нет файлов .docx, удовлетворяющих заданному шаблону имени.")
         return
 
     processed = 0
@@ -204,17 +233,26 @@ def process_folder(
         excel_file = out_dir / docx_file.with_suffix(".xlsx").name
         try:
             if word_tables_to_excel(docx_file, excel_file):
-                print(f"[OK] {docx_file.name} -> {excel_file.name}")
+                logger.info(f"[OK] {docx_file.name} -> {excel_file.name}")
                 processed += 1
             else:
-                print(f"[Пропущен] {docx_file.name} (таблицы не найдены или пусты)")
+                logger.warning(f"[Пропущен] {docx_file.name} (таблицы не найдены или пусты)")
         except Exception as e:
-            print(f"[Ошибка] {docx_file.name}: {e}")
+            logger.error(f"[Ошибка] {docx_file.name}: {e}")
 
-    print(f"\nГотово! Обработано файлов: {processed} из {len(docx_files)}")
+    logger.info(f"Готово! Обработано файлов: {processed} из {len(docx_files)}")
 
 
 if __name__ == "__main__":
-    target_dir = sys.argv[1] if len(sys.argv) > 1 else "."
-    process_folder(input_folder=target_dir)
-    input("\nНажмите Enter, чтобы закрыть окно...")
+    if getattr(sys, "frozen", False):
+        current_dir = Path(sys.executable).parent
+    else:
+        current_dir = Path(__file__).parent
+
+
+    log_path = os.path.join(current_dir, "A4sp_log.txt")
+    setup_logging(log_path)
+
+    logger.info("=== Запуск обработки папки ===")
+    process_folder(input_folder=str(current_dir))
+    logger.info("=== Обработка завершена ===")

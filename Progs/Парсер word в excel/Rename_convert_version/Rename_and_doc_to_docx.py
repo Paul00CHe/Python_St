@@ -1,21 +1,36 @@
 import logging
+import sys
 import os
 import re
 import shutil
 import win32com.client
+from pathlib import Path
 
-current_folder = os.path.dirname(os.path.abspath(__file__))
 
-log_path = os.path.join(current_folder, "process_log.txt")
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-    handlers=[
-        logging.FileHandler(log_path, encoding="utf-8"),
-        logging.StreamHandler()
-    ]
-)
+logger = logging.getLogger(__name__)
+
+
+def setup_logging(log_path):
+    """Настраивает логгер модуля: файл + консоль."""
+    if logger.handlers:          # уже настроен — ничего не делаем
+        return logger
+
+    logger.setLevel(logging.INFO)
+    formatter = logging.Formatter(
+        fmt="%(asctime)s | %(levelname)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    file_handler = logging.FileHandler(log_path, mode="w", encoding="utf-8")
+    file_handler.setFormatter(formatter)
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+
+    logger.addHandler(file_handler)
+    logger.addHandler(stream_handler)
+    logger.propagate = False     # чтобы не дублировалось через root
+    return logger
 
 
 def move_unaccounted_files(folder_path):
@@ -41,7 +56,7 @@ def move_unaccounted_files(folder_path):
         if zz_pattern.search(name):
             os.makedirs(unaccounted_folder, exist_ok=True)
             shutil.move(file_path, os.path.join(unaccounted_folder, filename))
-            logging.info(f"[Вне учета / Паттерн ZZ] Перемещен: {filename}")
+            logger.info(f"[Вне учета / Паттерн ZZ] Перемещен: {filename}")
 
     # Этап 1.2: Среди оставшихся файлов оставляем максимальную версию _аX (1..100) с приоритетом .docx
     groups = {}
@@ -84,9 +99,9 @@ def move_unaccounted_files(folder_path):
                     os.makedirs(unaccounted_folder, exist_ok=True)
                     shutil.move(file_path, os.path.join(unaccounted_folder, filename))
                     if ver == best_score[0]:
-                        logging.info(f"[Вне учета / Дубликат .doc] Перемещен: {filename} (оставлен .docx)")
+                        logger.info(f"[Вне учета / Дубликат .doc] Перемещен: {filename} (оставлен .docx)")
                     else:
-                        logging.info(f"[Вне учета / Устаревшая версия] Перемещен: {filename} (оставлена версия А{best_score[0]})")
+                        logger.info(f"[Вне учета / Устаревшая версия] Перемещен: {filename} (оставлена версия А{best_score[0]})")
 
 
 def convert_doc_to_docx(folder_path):
@@ -111,7 +126,7 @@ def convert_doc_to_docx(folder_path):
             doc_path = os.path.join(folder_path, filename)
             docx_path = os.path.splitext(doc_path)[0] + ".docx"
 
-            logging.info(f"[Конвертация] Начата обработка: {filename}")
+            logger.info(f"[Конвертация] Начата обработка: {filename}")
             try:
                 doc = word.Documents.Open(doc_path)
                 doc.SaveAs2(docx_path, FileFormat=16)
@@ -120,9 +135,9 @@ def convert_doc_to_docx(folder_path):
                 if os.path.exists(docx_path):
                     os.makedirs(backup_folder, exist_ok=True)
                     shutil.move(doc_path, os.path.join(backup_folder, filename))
-                    logging.info(f"[Конвертация] Успешно, оригинал в backup_doc: {filename}")
+                    logger.info(f"[Конвертация] Успешно, оригинал в backup_doc: {filename}")
             except Exception as e:
-                logging.error(f"[Ошибка конвертации] {filename}: {e}")
+                logger.error(f"[Ошибка конвертации] {filename}: {e}")
     finally:
         word.Quit()
 
@@ -147,13 +162,13 @@ def rename_docx_files(folder_path):
         match = rename_pattern.match(clean_name)
 
         if not match:
-            logging.info(f"[Без изменений / Не подошел под маску] {filename}")
+            logger.warning(f"[Без изменений / Не подошел под маску] {filename}")
             continue
 
         base, digits_code, only_vk, suffix_num = match.groups()
 
         if only_vk and not suffix_num:
-            logging.info(f"[Без изменений / Правило ВК] {filename}")
+            logger.warning(f"[Без изменений / Правило ВК] {filename}")
             continue
 
         code_upper = digits_code.upper()
@@ -169,15 +184,23 @@ def rename_docx_files(folder_path):
 
         if new_filename != filename:
             if os.path.exists(new_path):
-                logging.warning(f"[Пропуск переименования] Файл {new_filename} уже существует.")
+                logger.warning(f"[Пропуск переименования] Файл {new_filename} уже существует.")
             else:
                 os.rename(file_path, new_path)
-                logging.info(f"[Переименован] {filename} -> {new_filename}")
+                logger.info(f"[Переименован] {filename} -> {new_filename}")
 
 
 if __name__ == "__main__":
-    logging.info("=== Запуск обработки папки ===")
-    move_unaccounted_files(current_folder)
-    convert_doc_to_docx(current_folder)
-    rename_docx_files(current_folder)
-    logging.info("=== Обработка завершена ===\n")
+    if getattr(sys, "frozen", False):
+        current_dir = Path(sys.executable).parent
+    else:
+        current_dir = Path(__file__).parent
+
+    log_path = os.path.join(current_dir, "Rename_and_doc_to_docx_log.txt")
+    setup_logging(log_path)
+
+    logger.info("=== Запуск обработки папки ===")
+    move_unaccounted_files(current_dir)
+    convert_doc_to_docx(current_dir)
+    rename_docx_files(current_dir)
+    logger.info("=== Обработка завершена ===")

@@ -1,9 +1,37 @@
+import logging
+import os
 from pathlib import Path
 import re
 import sys
 from typing import List, Optional, Tuple
 from docx import Document
 import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+
+def setup_logging(log_path):
+    """Настраивает логгер модуля: файл + консоль."""
+    if logger.handlers:          # уже настроен — ничего не делаем
+        return logger
+
+    logger.setLevel(logging.INFO)
+    formatter = logging.Formatter(
+        fmt="%(asctime)s | %(levelname)s | %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    file_handler = logging.FileHandler(log_path, mode="w", encoding="utf-8")
+    file_handler.setFormatter(formatter)
+
+    stream_handler = logging.StreamHandler()
+    stream_handler.setFormatter(formatter)
+
+    logger.addHandler(file_handler)
+    logger.addHandler(stream_handler)
+    logger.propagate = False     # чтобы не дублировалось через root
+    return logger
+
 
 # Строгий шаблон для кодов внутри таблиц: zzz.zzzz.zzz (цифры 0-9)
 CODE_PATTERN = re.compile(r"(?<!\d)\d{3}\.\d{4}\.\d{3}(?!\d)")
@@ -305,7 +333,7 @@ def process_folder(
     ]
 
     if not docx_files:
-        print(
+        logger.warning(
             f"В папке '{in_dir}' не найдено файлов .docx, подходящих под шаблон XXXXX.362676.XXXXY."
         )
         return
@@ -316,17 +344,17 @@ def process_folder(
         excel_file = out_dir / docx_file.with_suffix(".xlsx").name
         try:
             if word_tables_to_excel(docx_file, excel_file, markers=markers):
-                print(f"[OK] {docx_file.name} -> {excel_file.name}")
+                logger.info(f"[OK] {docx_file.name} -> {excel_file.name}")
                 processed += 1
             else:
-                print(
+                logger.warning(
                     f"[Пропущен] {docx_file.name} (подходящих данных не найдено)"
                 )
         except Exception as e:
-            print(f"[Ошибка] {docx_file.name}: {e}")
+            logger.error(f"[Ошибка] {docx_file.name}: {e}")
 
-    print(
-        f"\nГотово! Обработано файлов: {processed} из {len(docx_files)} (всего .docx в папке: {len(all_docx)})"
+    logger.info(
+        f"Готово! Обработано файлов: {processed} из {len(docx_files)} (всего .docx в папке: {len(all_docx)})"
     )
 
 
@@ -336,6 +364,9 @@ if __name__ == "__main__":
     else:
         current_dir = Path(__file__).parent
 
-    print(f"Рабочая папка: {current_dir}\n")
+    log_path = os.path.join(current_dir, "A3elsp_log.txt")
+    setup_logging(log_path)
+
+    logger.info("=== Запуск обработки папки ===")
     process_folder(input_folder=str(current_dir), markers=TARGET_MARKERS)
-    input("\nНажмите Enter, чтобы закрыть окно...")
+    logger.info("=== Обработка завершена ===")
