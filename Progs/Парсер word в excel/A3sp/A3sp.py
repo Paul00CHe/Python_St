@@ -2,6 +2,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 from typing import List, Optional, Tuple
 from docx import Document
@@ -12,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 def setup_logging(log_path):
     """Настраивает логгер модуля: файл + консоль."""
-    if logger.handlers:          # уже настроен — ничего не делаем
+    if logger.handlers:  # уже настроен — ничего не делаем
         return logger
 
     logger.setLevel(logging.INFO)
@@ -29,7 +30,7 @@ def setup_logging(log_path):
 
     logger.addHandler(file_handler)
     logger.addHandler(stream_handler)
-    logger.propagate = False     # чтобы не дублировалось через root
+    logger.propagate = False  # чтобы не дублировалось через root
     return logger
 
 
@@ -46,6 +47,7 @@ PATTERN_3623 = re.compile(r"^\d{5}\.3623\d{2}\.\d{3,5}.*$")
 MARKER_SUMMARY = "сводные данные"
 MARKER_COMMON = "общие сводные данные"
 DEFAULT_MARKERS = (MARKER_SUMMARY, MARKER_COMMON)
+SKIPPED_FOLDER_NAME = "Пропущено в A3sp"
 
 
 def clean_and_extract(cells: List[str]) -> Tuple[List[str], List[str]]:
@@ -124,8 +126,6 @@ def extract_clean_row_cells(row, seen_tcs: set) -> List[str]:
     row_seen_tcs = set()
     for cell in row.cells:
         tc = cell._tc
-        # Если эта XML-ячейка уже встречалась в предыдущих строках (вертикальное объединение)
-        # или в этой же строке (горизонтальное объединение), считаем её пустой
         if tc in seen_tcs or tc in row_seen_tcs:
             result.append("")
         else:
@@ -157,7 +157,6 @@ def word_tables_to_excel(
         seen_tcs = set()
 
         for row in table.rows:
-            # Сначала получаем сырой текст для проверки маркера
             raw_text_cells = [
                 cell.text.strip().replace("\n", " ") for cell in row.cells
             ]
@@ -172,18 +171,11 @@ def word_tables_to_excel(
                 if matched_marker is None:
                     continue
 
-                # Строку с маркером НЕ включаем в результат —
-                # она уже помечена, начинаем собирать данные со следующей строки.
-                # Но её ячейки нужно «запомнить» в seen_tcs, чтобы не потерять
-                # информацию об объединённых ячейках (если маркер был в объединённой
-                # по вертикали ячейке, продолжение ниже не должно дублироваться).
                 extract_clean_row_cells(row, seen_tcs)
                 continue
 
-            # Извлекаем ячейки без дублирования от объединений Word
             cells = extract_clean_row_cells(row, seen_tcs)
 
-            # Для файлов 3623XX не берем первый столбец исходной таблицы
             if drop_first_col:
                 cells = cells[1:]
 
@@ -193,8 +185,6 @@ def word_tables_to_excel(
             raw_rows.append(cells)
 
         if raw_rows and matched_marker is not None:
-            # Для "Общие сводные данные" проверяем 3-й столбец (индекс 2),
-            # для "Сводные данные" — 1-й (индекс 0)
             key_idx = 2 if matched_marker == MARKER_COMMON.lower() else 0
             processed_rows = merge_multiline_rows(raw_rows, key_col_idx=key_idx)
 
@@ -224,6 +214,7 @@ def process_folder(
     in_dir = Path(input_folder)
     out_dir = Path(output_folder) if output_folder else in_dir
     out_dir.mkdir(parents=True, exist_ok=True)
+    skipped_dir = out_dir / SKIPPED_FOLDER_NAME
 
     all_docx = [
         f
@@ -232,6 +223,7 @@ def process_folder(
         and f.suffix.lower() == ".docx"
         and not f.name.startswith("~$")
     ]
+
     docx_files = [f for f in all_docx if FILENAME_PATTERN.match(f.stem)]
 
     if not docx_files:
@@ -241,6 +233,7 @@ def process_folder(
         return
 
     processed = 0
+    skipped = 0
     markers_str = "' или '".join(markers)
 
     for docx_file in docx_files:
@@ -250,14 +243,18 @@ def process_folder(
                 logger.info(f"[OK] {docx_file.name} -> {excel_file.name}")
                 processed += 1
             else:
+                skipped_dir.mkdir(parents=True, exist_ok=True)
+                dest_file = skipped_dir / docx_file.name
+                shutil.move(str(docx_file), str(dest_file))
+                skipped += 1
                 logger.warning(
-                    f"[Пропущен] {docx_file.name} (маркеры '{markers_str}' не найдены)"
+                    f"[Пропущен] {docx_file.name} (маркеры '{markers_str}' не найдены) -> перемещен в '{SKIPPED_FOLDER_NAME}'"
                 )
         except Exception as e:
             logger.error(f"[Ошибка] {docx_file.name}: {e}")
 
     logger.info(
-        f"Готово! Обработано файлов: {processed} из {len(docx_files)} (всего .docx в папке: {len(all_docx)})"
+        f"Готово! Обработано файлов: {processed}, пропущено и перемещено: {skipped} из {len(docx_files)} (всего .docx в папке: {len(all_docx)})"
     )
 
 
