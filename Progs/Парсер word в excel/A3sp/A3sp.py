@@ -48,6 +48,43 @@ MARKER_SUMMARY = "сводные данные"
 MARKER_COMMON = "общие сводные данные"
 DEFAULT_MARKERS = (MARKER_SUMMARY, MARKER_COMMON)
 SKIPPED_FOLDER_NAME = "Пропущено в A3sp"
+# Ключевые слова, характерные для шапки таблицы (в нижнем регистре)
+HEADER_KEYWORDS = (
+    "позиция",
+    "единицы",
+    "общая",
+    "наименование",
+    "код материала",
+    "масса, кг",
+    "общая толщина",
+    "расход материала",
+    "этап, вид работ",
+    "примечание",
+    "констр. группа",
+    "консрукторская группа",
+    "строит. р-н",
+    "строит. район",
+    "блок",
+    "секция",
+    "технологический комплект",
+    "код ед. изм.",
+    "кол. ед. изм.",
+    "код установки",
+    "изготовление",
+    "монтаж",
+    "отм. шп.",
+)
+# Строка считается шапкой, если содержит >= HEADER_MIN_HITS таких слов
+HEADER_MIN_HITS = 2
+SECTION_MARKERS = ("изделия", "материалы")
+
+def is_section_marker_row(cells: List[str]) -> bool:
+    """Строка — заголовок раздела «Изделия» или «Материалы» (одна непустая ячейка)."""
+    non_empty = [c.strip() for c in cells if not is_empty_cell(c)]
+    if len(non_empty) != 1:
+        return False
+    text = non_empty[0].lower()
+    return any(m in text for m in SECTION_MARKERS)
 
 
 def clean_and_extract(cells: List[str]) -> Tuple[List[str], List[str]]:
@@ -68,60 +105,72 @@ def clean_and_extract(cells: List[str]) -> Tuple[List[str], List[str]]:
     return cleaned_cells, found_codes
 
 
+def is_empty_cell(cell: str) -> bool:
+    """Ячейка пустая, если в ней нет ни одной буквы и ни одной цифры."""
+    if not cell:
+        return True
+    return not any(ch.isalnum() for ch in cell)
+
+
 def merge_multiline_rows(
-    raw_rows: List[List[str]], key_col_idx: int = 0
+    raw_rows: List[List[str]],
 ) -> List[List[str]]:
-    """Объединяет строки с пустой ключевой ячейкой (key_col_idx) с предыдущей основной строкой."""
     merged_rows: List[List[str]] = []
     current_row: Optional[List[str]] = None
     current_codes: List[str] = []
-    text_col_idx = 1  # Текст всегда дописываем во 2-й столбец (индекс 1)
+
+    def flush():
+        nonlocal current_row, current_codes
+        if current_row is not None:
+            current_row.append(", ".join(current_codes))
+            merged_rows.append(current_row)
+            current_row = None
+            current_codes = []
 
     for cells in raw_rows:
         cleaned_cells, found_codes = clean_and_extract(cells)
+        non_empty = sum(1 for c in cleaned_cells if not is_empty_cell(c))
 
-        # Проверяем, заполнена ли ключевая ячейка (0 для 1-го столбца, 2 для 3-го столбца)
-        is_main_row = (
-            len(cleaned_cells) > key_col_idx and bool(cleaned_cells[key_col_idx])
-        )
+        # Пропускаем только строки-маркеры разделов «Изделия» / «Материалы»
+        if is_section_marker_row(cleaned_cells):
+            continue
 
-        if is_main_row:
-            if current_row is not None:
-                current_row.append(", ".join(current_codes))
-                merged_rows.append(current_row)
+        # Полностью пустая строка — разделитель
+        if non_empty == 0:
+            flush()
+            current_row = [""] * len(cleaned_cells)
+            current_codes = []
+            continue
 
-            current_row = list(cleaned_cells)
-            current_codes = list(found_codes)
-        else:
-            if current_row is not None:
-                # Добавляем текст из 2-й ячейки (индекс 1), если она есть и не пустая
-                if (
-                    len(cleaned_cells) > text_col_idx
-                    and len(current_row) > text_col_idx
-                    and cleaned_cells[text_col_idx]
-                ):
-                    if current_row[text_col_idx]:
-                        current_row[text_col_idx] = (
-                            f"{current_row[text_col_idx]} {cleaned_cells[text_col_idx]}"
-                        )
-                    else:
-                        current_row[text_col_idx] = cleaned_cells[text_col_idx]
+        # Непустая строка — дочерняя
+        if current_row is None:
+            current_row = [""] * len(cleaned_cells)
+            current_codes = []
 
-                # Коды из дочерней строки тоже добавляем в общую копилку основной строки
-                current_codes.extend(found_codes)
+        max_len = max(len(cleaned_cells), len(current_row))
+        if len(current_row) < max_len:
+            current_row.extend([""] * (max_len - len(current_row)))
+
+        for i, cell_text in enumerate(cleaned_cells):
+            if is_empty_cell(cell_text):
+                continue
+            if i < len(current_row) and not is_empty_cell(current_row[i]):
+                current_row[i] = f"{current_row[i].strip()} {cell_text.strip()}"
             else:
-                current_row = list(cleaned_cells)
-                current_codes = list(found_codes)
+                current_row[i] = cell_text.strip()
 
-    if current_row is not None:
-        current_row.append(", ".join(current_codes))
-        merged_rows.append(current_row)
+        current_codes.extend(found_codes)
 
+    flush()
     return merged_rows
 
 
+def remove_empty_rows(rows: List[List[str]]) -> List[List[str]]:
+    """Удаляет полностью пустые строки из результата склейки."""
+    return [row for row in rows if any(c and c.strip() for c in row)]
+
+
 def extract_clean_row_cells(row, seen_tcs: set) -> List[str]:
-    """Извлекает текст ячеек строки, очищая дубликаты от объединенных по вертикали/горизонтали ячеек Word."""
     result = []
     row_seen_tcs = set()
     for cell in row.cells:
@@ -131,8 +180,37 @@ def extract_clean_row_cells(row, seen_tcs: set) -> List[str]:
         else:
             seen_tcs.add(tc)
             row_seen_tcs.add(tc)
-            result.append(cell.text.strip().replace("\n", " "))
+            text = cell.text.replace("\xa0", " ").replace("\t", " ").replace("\n", " ")
+            text = " ".join(text.split())
+            if is_empty_cell(text):
+                text = ""
+            result.append(text)
     return result
+
+
+def is_header_row(cells: List[str]) -> bool:
+    joined = " ".join(c.lower() for c in cells if not is_empty_cell(c))
+    hits = sum(1 for kw in HEADER_KEYWORDS if kw in joined)
+    return hits >= HEADER_MIN_HITS
+
+def is_column_number_row(cells: List[str]) -> bool:
+    tokens = []
+    for c in cells:
+        if is_empty_cell(c):
+            continue
+        for part in c.replace("\xa0", " ").split():
+            if is_empty_cell(part):
+                continue
+            tokens.append(part)
+    if len(tokens) < 2:
+        return False
+    for t in tokens:
+        s = t.rstrip(".")
+        if not s.isdigit():
+            return False
+        if not (1 <= int(s) <= 50):
+            return False
+    return True
 
 
 def word_tables_to_excel(
@@ -179,14 +257,18 @@ def word_tables_to_excel(
             if drop_first_col:
                 cells = cells[1:]
 
-            if not any(cells):
-                continue
+            if is_header_row(cells) or is_column_number_row(cells):
+                continue  # пропускаем повторяющуюся шапку
 
             raw_rows.append(cells)
 
         if raw_rows and matched_marker is not None:
-            key_idx = 2 if matched_marker == MARKER_COMMON.lower() else 0
-            processed_rows = merge_multiline_rows(raw_rows, key_col_idx=key_idx)
+            filtered_rows = [
+                row for row in raw_rows
+                if not (is_header_row(row) or is_column_number_row(row))
+            ]
+            processed_rows = merge_multiline_rows(filtered_rows)
+            processed_rows = remove_empty_rows(processed_rows)
 
             rows_with_filename = [
                 [file_label] + row for row in processed_rows
