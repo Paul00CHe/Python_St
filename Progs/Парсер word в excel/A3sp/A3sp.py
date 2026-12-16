@@ -275,14 +275,10 @@ def word_tables_to_excel(
 
             raw_rows.append(cells)
 
-        # Экспортируем таблицу, только если маркер уже найден
-        # (в этой или в одной из предыдущих таблиц) и есть данные.
+            # Экспортируем таблицу, только если маркер уже найден
+            # (в этой или в одной из предыдущих таблиц) и есть данные.
         if marker_found and raw_rows:
-            filtered_rows = [
-                row for row in raw_rows
-                if not (is_header_row(row) or is_column_number_row(row))
-            ]
-            processed_rows = merge_multiline_rows(filtered_rows)
+            processed_rows = merge_multiline_rows(raw_rows)
             processed_rows = remove_empty_rows(processed_rows)
 
             if processed_rows:
