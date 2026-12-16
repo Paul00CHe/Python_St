@@ -112,8 +112,35 @@ def is_empty_cell(cell: str) -> bool:
     return not any(ch.isalnum() for ch in cell)
 
 
+def _is_empty_row(cells: List[str]) -> bool:
+    """Пустая (ключевая) строка по п.2; последняя ячейка не учитывается.
+
+    Пустой считается строка, если среди cells[:-1]:
+      - все ячейки пусты; или
+      - первая учитываемая ячейка непустая;
+      - либо строка содержит SECTION_MARKERS.
+    """
+    if is_section_marker_row(cells):
+        return True
+
+    eval_cells = cells[:-1] if cells else []
+    if not eval_cells:
+        return True
+
+    filled = [i for i, c in enumerate(eval_cells) if not is_empty_cell(c)]
+    if not filled:
+        return True
+
+    if filled[0] == 0:
+        return True
+
+    return False
+
+
 def merge_multiline_rows(
     raw_rows: List[List[str]],
+    is_3623: bool = False,
+    markers: Tuple[str, ...] = DEFAULT_MARKERS,
 ) -> List[List[str]]:
     merged_rows: List[List[str]] = []
     current_row: Optional[List[str]] = None
@@ -127,26 +154,50 @@ def merge_multiline_rows(
             current_row = None
             current_codes = []
 
+    def is_marker_row(cells: List[str]) -> bool:
+        joined = " ".join(c.lower() for c in cells if not is_empty_cell(c))
+        return any(m.lower() in joined for m in markers)
+
     for cells in raw_rows:
         cleaned_cells, found_codes = clean_and_extract(cells)
-        non_empty = sum(1 for c in cleaned_cells if not is_empty_cell(c))
 
-        # Маркер раздела «Изделия» / «Материалы» — пропускаем,
-        # но считаем пустой (ключевой) строкой: закрываем предыдущую сборку.
+        # DEFAULT_MARKERS — ключевая строка, но её содержимое не берём:
+        # закрываем предыдущую сборку и открываем новую пустую.
+        if is_marker_row(cleaned_cells):
+            flush()
+            current_row = [""] * len(cleaned_cells)
+            current_codes = []
+            continue
+
+        # «Кодовая» строка (п.3) — только среди cells[:-1]
+        had_codes_eval = (
+            any(cleaned_cells[i] != cells[i] for i in range(len(cells) - 1))
+            if len(cells) > 1 else False
+        )
+
+        # SECTION_MARKERS — структурная пустая ключевая строка
         if is_section_marker_row(cleaned_cells):
             flush()
             current_row = [""] * len(cleaned_cells)
             current_codes = []
             continue
 
-        # Полностью пустая строка — разделитель
-        if non_empty == 0:
+        if is_3623:
+            # П.4 + «игнорировать последнюю»: 2+ заполненных среди cells[:-1]
+            eval_raw = cells[:-1] if cells else []
+            filled_raw = sum(1 for c in eval_raw if not is_empty_cell(c))
+            is_key = filled_raw >= 2
+        else:
+            # П.1–3 + «игнорировать последнюю»
+            is_key = (not had_codes_eval) and _is_empty_row(cleaned_cells)
+
+        if is_key:
             flush()
-            current_row = [""] * len(cleaned_cells)
-            current_codes = []
+            current_row = list(cleaned_cells)
+            current_codes = list(found_codes)
             continue
 
-        # Непустая строка — дочерняя
+        # Дочерняя строка — сливаем в текущую ключевую
         if current_row is None:
             current_row = [""] * len(cleaned_cells)
             current_codes = []
@@ -230,7 +281,7 @@ def word_tables_to_excel(
     valid_tables = []
     file_label = docx_path.stem
 
-    # Проверяем, нужно ли отбрасывать первый столбец исходной таблицы
+    # Файловый флаг: 3623 → первый столбец отбрасывается всегда
     drop_first_col = bool(PATTERN_3623.match(file_label))
 
     # Самая последняя таблица в документе всегда отбрасывается.
@@ -242,6 +293,17 @@ def word_tables_to_excel(
     marker_found = False
 
     for table in tables:
+        # Для 3623 — всегда. Для остальных — если в первой строке
+        # первого столбца стоит "Номер строки".
+        table_drop_first_col = drop_first_col
+        if not table_drop_first_col and table.rows:
+            first_row_cells = [
+                cell.text.strip().replace("\n", " ")
+                for cell in table.rows[0].cells
+            ]
+            if first_row_cells and "номер строки" in first_row_cells[0].lower():
+                table_drop_first_col = True
+
         raw_rows = []
         seen_tcs = set()
 
@@ -250,35 +312,33 @@ def word_tables_to_excel(
                 cell.text.strip().replace("\n", " ") for cell in row.cells
             ]
 
-            # Пока маркер не найден — ищем его в текущей строке.
+            marker_in_this_row = False
             if not marker_found:
                 row_lower = " ".join(c.lower() for c in raw_text_cells)
                 for m in sorted(markers, key=len, reverse=True):
                     if m.lower() in row_lower:
                         marker_found = True
+                        marker_in_this_row = True
                         break
-
                 if not marker_found:
                     continue
 
-                # Строка с маркером — служебная, в данные не попадает.
-                extract_clean_row_cells(row, seen_tcs)
-                continue
-
             cells = extract_clean_row_cells(row, seen_tcs)
 
-            if drop_first_col:
+            if table_drop_first_col:
                 cells = cells[1:]
 
-            if is_header_row(cells) or is_column_number_row(cells):
-                continue  # пропускаем повторяющуюся шапку
+            if not marker_in_this_row and (
+                is_header_row(cells) or is_column_number_row(cells)
+            ):
+                continue
 
             raw_rows.append(cells)
 
-            # Экспортируем таблицу, только если маркер уже найден
-            # (в этой или в одной из предыдущих таблиц) и есть данные.
         if marker_found and raw_rows:
-            processed_rows = merge_multiline_rows(raw_rows)
+            processed_rows = merge_multiline_rows(
+                raw_rows, is_3623=drop_first_col, markers=markers
+            )
             processed_rows = remove_empty_rows(processed_rows)
 
             if processed_rows:
