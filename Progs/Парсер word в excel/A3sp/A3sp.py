@@ -131,8 +131,12 @@ def merge_multiline_rows(
         cleaned_cells, found_codes = clean_and_extract(cells)
         non_empty = sum(1 for c in cleaned_cells if not is_empty_cell(c))
 
-        # Пропускаем только строки-маркеры разделов «Изделия» / «Материалы»
+        # Маркер раздела «Изделия» / «Материалы» — пропускаем,
+        # но считаем пустой (ключевой) строкой: закрываем предыдущую сборку.
         if is_section_marker_row(cleaned_cells):
+            flush()
+            current_row = [""] * len(cleaned_cells)
+            current_codes = []
             continue
 
         # Полностью пустая строка — разделитель
@@ -229,9 +233,16 @@ def word_tables_to_excel(
     # Проверяем, нужно ли отбрасывать первый столбец исходной таблицы
     drop_first_col = bool(PATTERN_3623.match(file_label))
 
-    for table in doc.tables:
+    # Самая последняя таблица в документе всегда отбрасывается.
+    tables = list(doc.tables)
+    if len(tables) <= 1:
+        return False
+    tables = tables[:-1]
+
+    marker_found = False
+
+    for table in tables:
         raw_rows = []
-        matched_marker: Optional[str] = None
         seen_tcs = set()
 
         for row in table.rows:
@@ -239,16 +250,18 @@ def word_tables_to_excel(
                 cell.text.strip().replace("\n", " ") for cell in row.cells
             ]
 
-            if matched_marker is None:
+            # Пока маркер не найден — ищем его в текущей строке.
+            if not marker_found:
                 row_lower = " ".join(c.lower() for c in raw_text_cells)
                 for m in sorted(markers, key=len, reverse=True):
                     if m.lower() in row_lower:
-                        matched_marker = m.lower()
+                        marker_found = True
                         break
 
-                if matched_marker is None:
+                if not marker_found:
                     continue
 
+                # Строка с маркером — служебная, в данные не попадает.
                 extract_clean_row_cells(row, seen_tcs)
                 continue
 
@@ -262,7 +275,9 @@ def word_tables_to_excel(
 
             raw_rows.append(cells)
 
-        if raw_rows and matched_marker is not None:
+        # Экспортируем таблицу, только если маркер уже найден
+        # (в этой или в одной из предыдущих таблиц) и есть данные.
+        if marker_found and raw_rows:
             filtered_rows = [
                 row for row in raw_rows
                 if not (is_header_row(row) or is_column_number_row(row))
@@ -270,10 +285,11 @@ def word_tables_to_excel(
             processed_rows = merge_multiline_rows(filtered_rows)
             processed_rows = remove_empty_rows(processed_rows)
 
-            rows_with_filename = [
-                [file_label] + row for row in processed_rows
-            ]
-            valid_tables.append(rows_with_filename)
+            if processed_rows:
+                rows_with_filename = [
+                    [file_label] + row for row in processed_rows
+                ]
+                valid_tables.append(rows_with_filename)
 
     if not valid_tables:
         return False
