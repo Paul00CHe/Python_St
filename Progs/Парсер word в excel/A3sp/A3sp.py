@@ -47,6 +47,77 @@ PATTERN_3623 = re.compile(r"^\d{5}\.3623\d{2}\.\d{3,5}.*$")
 MARKER_SUMMARY = "сводные данные"
 MARKER_COMMON = "общие сводные данные"
 DEFAULT_MARKERS = (MARKER_SUMMARY, MARKER_COMMON)
+
+
+def _normalize_for_marker(text: str) -> str:
+    """Нормализует текст для сравнения с маркером:
+    нижний регистр, ё → е, удаление служебных/нечитаемых символов,
+    схлопывание пробелов.
+    """
+    lowered = text.lower().replace("ё", "е")
+    cleaned = "".join(
+        ch if (ch.isalnum() or ch.isspace()) else " "
+        for ch in lowered
+    )
+    return " ".join(cleaned.split())
+
+
+def _row_matches_marker(cells: List[str], marker: str) -> Optional[str]:
+    """Проверяет строку на соответствие маркеру.
+
+    Возвращает:
+      'exact'   — вся строка (склеенные непустые ячейки) равна маркеру;
+      'partial' — маркер содержится в строке;
+      None      — совпадения нет.
+    """
+    marker_norm = _normalize_for_marker(marker)
+    if not marker_norm:
+        return None
+    joined = _normalize_for_marker(
+        " ".join(c for c in cells if not is_empty_cell(c))
+    )
+    if not joined:
+        return None
+    if joined == marker_norm:
+        return "exact"
+    if marker_norm in joined:
+        return "partial"
+    return None
+
+
+def _find_marker_in_tables(
+    tables,
+    markers: Tuple[str, ...] = DEFAULT_MARKERS,
+) -> Tuple[Optional[int], Optional[int], Optional[str]]:
+    """Ищет маркер в таблицах документа.
+    Сначала — жёсткое совпадение (строка = маркер) по всем таблицам.
+    Если не нашли — неполное (маркер содержится в строке).
+
+    Возвращает (table_idx, row_idx, kind) или (None, None, None).
+    """
+    # Длинные маркеры проверяем первыми, чтобы "общие сводные данные"
+    # не терялись на фоне "сводные данные".
+    ordered_markers = sorted(markers, key=len, reverse=True)
+
+    # Проход 1: жёсткое совпадение
+    for t_idx, table in enumerate(tables):
+        for r_idx, row in enumerate(table.rows):
+            cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+            for m in ordered_markers:
+                if _row_matches_marker(cells, m) == "exact":
+                    return t_idx, r_idx, "exact"
+
+    # Проход 2: неполное совпадение
+    for t_idx, table in enumerate(tables):
+        for r_idx, row in enumerate(table.rows):
+            cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+            for m in ordered_markers:
+                if _row_matches_marker(cells, m) == "partial":
+                    return t_idx, r_idx, "partial"
+
+    return None, None, None
+
+
 SKIPPED_FOLDER_NAME = "Пропущено в A3sp"
 # Ключевые слова, характерные для шапки таблицы (в нижнем регистре)
 HEADER_KEYWORDS = (
@@ -155,8 +226,10 @@ def merge_multiline_rows(
             current_codes = []
 
     def is_marker_row(cells: List[str]) -> bool:
-        joined = " ".join(c.lower() for c in cells if not is_empty_cell(c))
-        return any(m.lower() in joined for m in markers)
+        for m in markers:
+            if _row_matches_marker(cells, m) is not None:
+                return True
+        return False
 
     for cells in raw_rows:
         cleaned_cells, found_codes = clean_and_extract(cells)
@@ -290,9 +363,15 @@ def word_tables_to_excel(
         return False
     tables = tables[:-1]
 
-    marker_found = False
+    # Ищем строку-маркер: сначала жёсткое совпадение по всему документу,
+    # если не нашли — неполное.
+    marker_t_idx, marker_r_idx, _marker_kind = _find_marker_in_tables(
+        tables, markers
+    )
+    if marker_t_idx is None:
+        return False
 
-    for table in tables:
+    for t_idx, table in enumerate(tables):
         # Для 3623 — всегда. Для остальных — если в первой строке
         # первого столбца стоит "Номер строки".
         table_drop_first_col = drop_first_col
@@ -301,41 +380,35 @@ def word_tables_to_excel(
                 cell.text.strip().replace("\n", " ")
                 for cell in table.rows[0].cells
             ]
-            if first_row_cells and "номер строки" in first_row_cells[0].lower():
+            if first_row_cells and "номер строки" and "№ строки" in first_row_cells[0].lower():
                 table_drop_first_col = True
 
         raw_rows = []
         seen_tcs = set()
 
-        for row in table.rows:
-            raw_text_cells = [
-                cell.text.strip().replace("\n", " ") for cell in row.cells
-            ]
+        for r_idx, row in enumerate(table.rows):
+            # Всё, что до строки-маркера (включительно — сам маркер обрабатываем),
+            # пропускаем: накопление начинается со строки-маркера.
+            if (t_idx, r_idx) < (marker_t_idx, marker_r_idx):
+                continue
 
-            marker_in_this_row = False
-            if not marker_found:
-                row_lower = " ".join(c.lower() for c in raw_text_cells)
-                for m in sorted(markers, key=len, reverse=True):
-                    if m.lower() in row_lower:
-                        marker_found = True
-                        marker_in_this_row = True
-                        break
-                if not marker_found:
-                    continue
+            is_marker_row_here = (
+                t_idx == marker_t_idx and r_idx == marker_r_idx
+            )
 
             cells = extract_clean_row_cells(row, seen_tcs)
 
             if table_drop_first_col:
                 cells = cells[1:]
 
-            if not marker_in_this_row and (
+            if not is_marker_row_here and (
                 is_header_row(cells) or is_column_number_row(cells)
             ):
                 continue
 
             raw_rows.append(cells)
 
-        if marker_found and raw_rows:
+        if raw_rows:
             processed_rows = merge_multiline_rows(
                 raw_rows, is_3623=drop_first_col, markers=markers
             )
