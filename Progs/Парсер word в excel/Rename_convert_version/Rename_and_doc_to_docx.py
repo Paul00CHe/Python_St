@@ -145,7 +145,7 @@ def convert_doc_to_docx(folder_path):
 def rename_docx_files(folder_path):
     """Шаг 3: Переименование .docx файлов по заданным шаблонам."""
     rename_pattern = re.compile(
-        r"^(\d{5}\.\d{6}\.\d{3,5})\s+(?:(\d{2}(?:[вb][кk])?)|([вb][кk]))(?:\s*_[аa]\s*(\d+))?$",
+        r"^(\d{5}\.\d{6}\.\d{3,5})\s*((\d{2}\s*([вb][кk])?)|([вb][кk]))?(?:\s*_[аa]\s*(\d+))?$",
         re.IGNORECASE
     )
 
@@ -165,17 +165,35 @@ def rename_docx_files(folder_path):
             logger.warning(f"[Без изменений / Не подошел под маску] {filename}")
             continue
 
-        base, digits_code, only_vk, suffix_num = match.groups()
+        base = match.group(1)          # Базовый код (12345.123456.12345)
+        block = match.group(2)         # Блок целиком ('04ВК', '04 ВК', '04', 'ВК' или None)
+        only_vk = match.group(5)       # Только 'ВК' без цифр (или None)
+        suffix_num = match.group(6)    # Номер после _а ('2' или None)
 
-        if only_vk and not suffix_num:
-            logger.warning(f"[Без изменений / Правило ВК] {filename}")
+        # Если нет блока после базового кода и нет версии _аX — имя уже в нужном виде
+        if block is None and suffix_num is None:
+            logger.warning(f"[Без изменений / Нет кода] {filename}")
             continue
 
-        code_upper = digits_code.upper()
-        if len(code_upper) == 4:
-            code_upper = code_upper[:2] + "ВК"
+        # Правило ВК без цифр (сохранено из вашей исходной логики)
+        if only_vk:
+            if suffix_num:
+                logger.warning(f"[Без изменений / Правило ВК с версией] {filename}")
+            else:
+                logger.warning(f"[Без изменений / Правило ВК] {filename}")
+            continue
 
-        new_name = f"{base}.{code_upper}"
+        new_name = base
+
+        if block:
+            # Убираем лишние пробелы и приводим латинские B/K к кириллическим ВК
+            clean_block = block.replace(" ", "").upper().replace("B", "В").replace("K", "К")
+            if clean_block.endswith("ВК"):
+                digits = clean_block[:2]
+                new_name += f".{digits} ВК"
+            else:
+                new_name += f".{clean_block}"
+
         if suffix_num:
             new_name += f" А{suffix_num}"
 
@@ -188,6 +206,8 @@ def rename_docx_files(folder_path):
             else:
                 os.rename(file_path, new_path)
                 logger.info(f"[Переименован] {filename} -> {new_filename}")
+        else:
+            logger.warning(f"[Без изменений] {filename}")
 
 
 if __name__ == "__main__":
